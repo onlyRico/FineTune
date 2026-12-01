@@ -1,0 +1,54 @@
+name: Test Build
+
+# Builds an ad-hoc signed FineTune.app and uploads it as a downloadable
+# artifact, so the app can be tested without a local Xcode install.
+# Runs on pushes to fix/** branches, or manually from the Actions tab.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'fix/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-app:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Build (Release, ad-hoc signed)
+        run: |
+          xcodebuild build \
+            -project FineTune.xcodeproj \
+            -scheme FineTune \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM=""
+
+      - name: Verify signature and package app
+        run: |
+          APP=build/DerivedData/Build/Products/Release/FineTune.app
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          mkdir -p build/out
+          # ditto keeps symlinks, permissions and code signatures intact
+          ditto -c -k --keepParent "$APP" build/out/FineTune.zip
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: FineTune-test-build
+          path: build/out/FineTune.zip
+          retention-days: 14

@@ -36,6 +36,11 @@ nonisolated struct AppSettings: Codable, Equatable {
     // Notifications
     var showDeviceDisconnectAlerts: Bool = true
 
+    // DDC/CI monitor speaker volume control over I2C. Some USB-C → HDMI adapters
+    // drop the display link when DDC traffic hits them; this can be turned off,
+    // and is turned off automatically if DDC traffic appears to drop a display.
+    var ddcEnabled: Bool = true
+
     // Audio Processing
     var loudnessCompensationEnabled: Bool = false  // ISO 226:2023 equal-loudness contour compensation
     var loudnessEqualizationEnabled: Bool = false  // Real-time loudness equalization
@@ -70,6 +75,7 @@ nonisolated struct AppSettings: Codable, Equatable {
         defaultNewAppVolume = try c.decodeIfPresent(Float.self, forKey: .defaultNewAppVolume) ?? 1.0
         lockInputDevice = try c.decodeIfPresent(Bool.self, forKey: .lockInputDevice) ?? true
         showDeviceDisconnectAlerts = try c.decodeIfPresent(Bool.self, forKey: .showDeviceDisconnectAlerts) ?? true
+        ddcEnabled = try c.decodeIfPresent(Bool.self, forKey: .ddcEnabled) ?? true
         loudnessCompensationEnabled = try c.decodeIfPresent(Bool.self, forKey: .loudnessCompensationEnabled) ?? false
         loudnessEqualizationEnabled = try c.decodeIfPresent(Bool.self, forKey: .loudnessEqualizationEnabled) ?? false
         hudStyle = try c.decodeIfPresent(HUDStyle.self, forKey: .hudStyle) ?? .tahoe

@@ -46,6 +46,11 @@ struct AudioTab: View {
         .onChange(of: settings.appSettings.loudnessEqualizationEnabled) { _, newValue in
             audioEngine.setLoudnessEqualizationEnabled(newValue)
         }
+        #if !APP_STORE
+        .onChange(of: settings.appSettings.ddcEnabled) { _, newValue in
+            audioEngine.ddcController.setEnabled(newValue)
+        }
+        #endif
     }
 
     // MARK: - Volume
@@ -89,6 +94,18 @@ struct AudioTab: View {
                     .labelsHidden()
             }
             SettingsRowDivider()
+            #if !APP_STORE
+            SettingsRow(
+                "Monitor Speaker Control (DDC)",
+                description: "Control external monitor volume over DDC. Turn off if your display flickers or disconnects (common with USB-C/HDMI adapters)"
+            ) {
+                Toggle("", isOn: $settings.appSettings.ddcEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+            SettingsRowDivider()
+            #endif
             SettingsRow(
                 "System Sounds",
                 description: "Where alerts and effects play"

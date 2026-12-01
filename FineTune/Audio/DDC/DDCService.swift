@@ -80,6 +80,26 @@ enum DDCError: Error {
     case checksumMismatch
     case invalidResponse
     case unsupportedVCP
+    case noDDCResponse
+}
+
+// MARK: - Abort Flag
+
+/// Thread-safe flag that stops all in-flight and future I2C traffic immediately.
+/// Set when DDC is disabled or when I2C traffic appears to have knocked a display
+/// offline (common with USB-C → HDMI dongles whose protocol converter chokes on DDC/CI).
+final class DDCAbortFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var aborted = false
+
+    var isAborted: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return aborted
+    }
+
+    func set(_ value: Bool) {
+        lock.lock(); aborted = value; lock.unlock()
+    }
 }
 
 // MARK: - DDC Service
@@ -89,6 +109,7 @@ enum DDCError: Error {
 /// All methods are synchronous and should be called from a background queue.
 final class DDCService: @unchecked Sendable {
     private let service: CFTypeRef
+    private let abortFlag: DDCAbortFlag
 
     // I2C addressing (DDC/CI standard)
     private let chipAddress: UInt32 = 0x37       // 7-bit DDC slave address
@@ -101,8 +122,9 @@ final class DDCService: @unchecked Sendable {
     private let retryCount = 5                   // Full write+read retry cycles
     private let retrySleepTime: UInt32 = 100_000 // 100ms between retries
 
-    init(service: CFTypeRef) {
+    init(service: CFTypeRef, abortFlag: DDCAbortFlag) {
         self.service = service
+        self.abortFlag = abortFlag
     }
 
     // MARK: - I2C Write/Read Primitives
@@ -113,6 +135,7 @@ final class DDCService: @unchecked Sendable {
         // Write command (potentially multiple times, matching MonitorControl)
         var writeSuccess = false
         for _ in 0..<numWriteCycles {
+            guard !abortFlag.isAborted else { throw DDCError.apiNotAvailable }
             usleep(writeSleepTime)
             let result = packet.withUnsafeBufferPointer { buf in
                 IOAVServiceLoader.writeI2C(service: service, chipAddress: chipAddress,
@@ -124,6 +147,7 @@ final class DDCService: @unchecked Sendable {
 
         // Wait for monitor to prepare response
         usleep(readSleepTime)
+        guard !abortFlag.isAborted else { throw DDCError.apiNotAvailable }
 
         // Read response (11 bytes) — read address is 0, not 0x51
         var reply = [UInt8](repeating: 0, count: 11)
@@ -145,6 +169,7 @@ final class DDCService: @unchecked Sendable {
         var lastResult: IOReturn = kIOReturnError
         var anySucceeded = false
         for _ in 0..<numWriteCycles {
+            guard !abortFlag.isAborted else { throw DDCError.apiNotAvailable }
             usleep(writeSleepTime)
             lastResult = packet.withUnsafeBufferPointer { buf in
                 IOAVServiceLoader.writeI2C(service: service, chipAddress: chipAddress,
@@ -167,13 +192,14 @@ final class DDCService: @unchecked Sendable {
         var lastError: DDCError = .readFailed(kIOReturnError)
 
         for attempt in 0..<retryCount {
+            guard !abortFlag.isAborted else { throw DDCError.apiNotAvailable }
             do {
                 let reply = try i2cWriteRead(packet: packet)
 
                 // Check for all-zeros (no DDC support — e.g. built-in display)
                 if reply.allSatisfy({ $0 == 0 }) {
                     logger.debug("readVCP(0x\(String(code, radix: 16))): all-zero response (no DDC)")
-                    throw DDCError.invalidResponse
+                    throw DDCError.noDDCResponse
                 }
 
                 // Check for NULL response (0x6E, 0x80 = monitor busy)
@@ -190,6 +216,14 @@ final class DDCService: @unchecked Sendable {
                 return try parseVCPResponse(reply, expectedCode: code)
             } catch let error as DDCError {
                 lastError = error
+                // Don't keep hammering the bus when nothing answers: a failed write
+                // (no ACK), an all-zero reply or an explicit "unsupported" are not
+                // transient. Repeated I2C traffic is what destabilises some
+                // USB-C/HDMI converters, so only retry genuinely transient errors.
+                if case .writeFailed = error { break }
+                if case .apiNotAvailable = error { break }
+                if case .unsupportedVCP = error { break }
+                if case .noDDCResponse = error { break }
                 if attempt < retryCount - 1 { usleep(retrySleepTime) }
             }
         }
@@ -206,11 +240,13 @@ final class DDCService: @unchecked Sendable {
         var lastError: DDCError = .writeFailed(kIOReturnError)
 
         for attempt in 0..<retryCount {
+            guard !abortFlag.isAborted else { throw DDCError.apiNotAvailable }
             do {
                 try i2cWrite(packet: packet)
                 return
             } catch let error as DDCError {
                 lastError = error
+                if case .apiNotAvailable = error { break }
                 if attempt < retryCount - 1 { usleep(retrySleepTime) }
             }
         }
@@ -226,6 +262,7 @@ final class DDCService: @unchecked Sendable {
     /// are siblings, not ancestors of DCPAVServiceProxy entries).
     /// Returns the EDID manufacturer/product/serial identifiers, or nil if the read fails.
     func readEDID() -> (vendorID: UInt32, productID: UInt32, serialNumber: UInt32)? {
+        guard !abortFlag.isAborted else { return nil }
         // EDID lives at I2C slave address 0x50, starting at offset 0
         let edidAddress: UInt32 = 0x50
         var edidData = [UInt8](repeating: 0, count: 128)
@@ -261,10 +298,6 @@ final class DDCService: @unchecked Sendable {
 
     // MARK: - Convenience
 
-    /// Checks if this display supports audio volume control (VCP 0x62).
-    func supportsAudioVolume() -> Bool {
-        (try? readVCP(0x62)) != nil
-    }
 
     /// Gets current audio volume (0-100).
     func getAudioVolume() throws -> (current: Int, max: Int) {
@@ -315,7 +348,7 @@ extension DDCService {
     /// Returns pairs of (io_service_t entry, DDCService).
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FineTune", category: "DDCService")
 
-    static func discoverServices() -> [(entry: io_service_t, service: DDCService)] {
+    static func discoverServices(abortFlag: DDCAbortFlag) -> [(entry: io_service_t, service: DDCService)] {
         guard IOAVServiceLoader.ensureLoaded() else {
             logger.error("discoverServices: IOAVService APIs not available")
             return []
@@ -350,7 +383,7 @@ extension DDCService {
             }
 
             if let avService = IOAVServiceLoader.createService(for: entry) {
-                services.append((entry: entry, service: DDCService(service: avService)))
+                services.append((entry: entry, service: DDCService(service: avService, abortFlag: abortFlag)))
                 logger.debug("discoverServices: created IOAVService for entry \(entryCount) (location: \(location ?? "unknown"))")
             } else {
                 logger.debug("discoverServices: IOAVServiceCreateWithService failed for entry \(entryCount)")
